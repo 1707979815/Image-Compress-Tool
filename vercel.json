@@ -4,7 +4,10 @@
   "framework": null,
   "outputDirectory": "dist",
   "functions": {
-    "api/[...path].ts": {
+    "api/compress/sharp.ts": {
+      "maxDuration": 60
+    },
+    "api/compress/jimp.ts": {
       "maxDuration": 60
     }
   }

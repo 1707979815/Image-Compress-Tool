@@ -14,8 +14,13 @@
 
 ```text
 GitHub/
-├─ api/
-│  └─ [...path].ts      # Vercel 无服务器函数：catch-all，承载全部 /api/* 路由
+├─ api/                 # 无服务器函数，按文件系统路由（一个文件 = 一个接口）
+│  ├─ _lib/compress.ts  # 公共代码：压缩实现 + app 装配（下划线开头，不暴露为路由）
+│  ├─ health.ts         # GET  /api/health
+│  ├─ test.ts           # GET  /api/test
+│  ├─ compress/sharp.ts # POST /api/compress/sharp
+│  ├─ compress/jimp.ts  # POST /api/compress/jimp
+│  └─ video/sequence.ts # POST /api/video/sequence
 ├─ dist/                # 前端构建产物（Web-h5 的输出）
 │  ├─ index.html
 │  └─ assets/{js,css}/
@@ -27,13 +32,13 @@ GitHub/
 
 ## 2. 提供的能力
 
-| 接口 | 说明 |
-| --- | --- |
-| `GET /api/health` | 健康检查，返回 `{ status, service, creator }` |
-| `GET /api/test` | 连通性测试 |
-| `POST /api/compress/sharp` | sharp 压缩（jpeg / png / webp / avif / original） |
-| `POST /api/compress/jimp` | jimp 压缩（jpeg / png / bmp / tiff / gif） |
-| `POST /api/video/sequence` | **固定返回 501** `VIDEO_NOT_SUPPORTED` |
+| 接口 | 文件 | 说明 |
+| --- | --- | --- |
+| `GET /api/health` | `api/health.ts` | 健康检查，返回 `{ status, service, creator }` |
+| `GET /api/test` | `api/test.ts` | 连通性测试 |
+| `POST /api/compress/sharp` | `api/compress/sharp.ts` | sharp 压缩（jpeg / png / webp / avif / original） |
+| `POST /api/compress/jimp` | `api/compress/jimp.ts` | jimp 压缩（jpeg / png / bmp / tiff / gif） |
+| `POST /api/video/sequence` | `api/video/sequence.ts` | **固定返回 501** `VIDEO_NOT_SUPPORTED` |
 
 参数与语义与 `Web/Web-node` 完全一致（`quality` 为 0–1 小数、`format` 为 mime、
 `resizeMode` 为 `auto`/`width`/`height`，`progressive`/`lossless`/`losslessLevel` 仅 sharp 系生效）。
@@ -46,8 +51,11 @@ GitHub/
    sharp 并发设为 1，避免挤占函数仅有的 vCPU。
 2. **去掉 ffmpeg / ffprobe**：Vercel 镜像不含 ffmpeg，二进制体积也远超函数限制。
    视频抽帧接口返回 501 而非 404，便于前端区分「环境不支持」与「接口不存在」。
-3. **不监听端口**：导出 express app 作为 handler，由 Vercel 调用。
+3. **不监听端口**：每个函数文件导出一个 express app 作为 handler，由 Vercel 调用。
 4. **前端 `VITE_API_URL` 为空**：页面与接口同源，请求相对路径 `/api/*`。
+5. **按文件系统路由，不用 catch-all**：曾用 `api/[...path].ts` 单函数承载全部 `/api/*`，
+   但线上只有单段路径能命中，`/api/compress/sharp` 等多段路径会被平台直接判 404。
+   现改为一接口一文件，公共逻辑放在 `api/_lib/`（下划线开头不暴露为路由）。
 
 ## 4. 请求体积上限（重要）
 
@@ -91,9 +99,11 @@ cd Web/Web-h5
 npx vite build --mode staging --outDir ../../GitHub/dist
 ```
 
-后端：`api/[...path].ts` 是从 `Web/Web-node/server.ts` 与
-`workers/compression-worker.js` 迁移而来，源码变更后需手工同步本文件
+后端：`api/_lib/compress.ts` 与 `api/` 下的路由文件是从 `Web/Web-node/server.ts` 与
+`workers/compression-worker.js` 迁移而来，源码变更后需手工同步
 （去掉 worker 与 ffmpeg 相关部分，其余压缩逻辑逐行对应）。
+压缩实现集中在 `api/_lib/compress.ts` 的 `compressImage`，
+sharp / jimp 两个路由共用 `mountCompress`，差异只在 engine 参数。
 
 依赖版本应与 `Web/Web-node/package.json` 保持一致，避免两处行为分叉。
 

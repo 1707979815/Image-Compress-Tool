@@ -1,13 +1,21 @@
-import express, { type Request, type Response, type NextFunction } from "express";
+import express, {
+  type Express,
+  type NextFunction,
+  type Request,
+  type Response,
+} from "express";
 import multer from "multer";
 import sharp from "sharp";
 import { Jimp } from "jimp";
 import cors from "cors";
 
-// === 配置区域 ===
-// Vercel 无服务器函数：不需要（也不能）监听端口，导出 handler 即可。
+// === 公共区域（被 api/ 下的各函数共享） ===
+// Vercel 会把 api/ 下每个文件当成一个独立函数；以 `_` 开头的目录不会成为路由，
+// 因此这里只放「被 import 的公共代码」，不导出 handler。
 // 上传上限沿用 Web-node 的 20MB；注意 Vercel 平台对请求体本身有 4.5MB 硬限制，
-// 超过该体积的请求在到达本函数之前就会被平台以 413 拒绝。
+// 超过该体积的请求在到达函数之前就会被平台以 413 拒绝。
+
+export const CREATOR = "DreamLife (zhou)";
 
 // Sharp 并发与缓存：无服务器环境下每次请求都是独立进程，保持轻量设置。
 sharp.cache(true);
@@ -22,24 +30,26 @@ interface MulterRequest extends Request {
   file?: Express.Multer.File;
 }
 
+interface CompressOptions {
+  quality: number;
+  format: string;
+  maxWidthOrHeight: string;
+  width: string;
+  height: string;
+  resizeMode: string;
+  progressive: boolean;
+  lossless: boolean;
+  losslessLevel: number;
+}
+
 /**
  * 压缩单张图片。原 Web-node 用 worker_threads 执行，Vercel 下改为同进程直接执行：
  * 无服务器函数本身已按请求隔离，且多开线程会挤占仅有的 vCPU。
  */
-async function compressImage(
+export async function compressImage(
   engine: "sharp" | "jimp",
   buffer: Buffer,
-  options: {
-    quality: number;
-    format: string;
-    maxWidthOrHeight: string;
-    width: string;
-    height: string;
-    resizeMode: string;
-    progressive: boolean;
-    lossless: boolean;
-    losslessLevel: number;
-  },
+  options: CompressOptions,
 ): Promise<{ buffer: Buffer; mime: string }> {
   const {
     quality,
@@ -218,179 +228,104 @@ async function compressImage(
   return { buffer: Buffer.from(resultBuffer), mime };
 }
 
-const app = express();
+/**
+ * 每个函数文件各自建立一个 express app：公共中间件 + 本函数的路由 + 404/错误处理。
+ * 因为 Vercel 用文件系统路由，函数内只需要精确匹配自己那一条路径，
+ * 不再需要旧实现里「补回 /api 前缀」的中间件。
+ */
+export function buildApp(mount: (app: Express) => void): Express {
+  const app = express();
 
-// Vercel 的 catch-all 函数（api/[...path].ts）在不同版本里传给 handler 的 req.url
-// 可能是 "/api/xxx"，也可能已被剥成 "/xxx"。这里统一补回 /api 前缀，
-// 保证下面的路由表在任何情况下都能匹配。
-app.use((req: Request, _res: Response, next: NextFunction) => {
-  const url = req.url || "/";
-  if (!url.startsWith("/api")) {
-    req.url = `/api${url.startsWith("/") ? "" : "/"}${url}`;
-  }
-  next();
-});
+  app.use(cors());
 
-app.use(cors());
-
-// 创造者标识：所有响应都带上创造者信息
-app.use((_req: Request, res: Response, next: NextFunction) => {
-  res.setHeader("X-Creator", "DreamLife (zhou)");
-  next();
-});
-app.use(express.json({ limit: "50mb" }));
-app.use(express.urlencoded({ extended: true, limit: "50mb" }));
-
-// 请求日志中间件
-app.use((req: Request, _res: Response, next: NextFunction) => {
-  console.log(`${new Date().toISOString()} ${req.method} ${req.url}`);
-  next();
-});
-
-// 健康检查
-app.get("/api/health", (_req: Request, res: Response) => {
-  res.json({
-    status: "ok",
-    service: "procompress-vercel",
-    creator: "DreamLife (zhou)",
+  // 创造者标识：所有响应都带上创造者信息
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader("X-Creator", CREATOR);
+    next();
   });
-});
 
-// 测试 API
-app.get("/api/test", (_req: Request, res: Response) => {
-  res.json({ message: "API is working!" });
-});
+  app.use(express.json({ limit: "50mb" }));
+  app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
-// Sharp 压缩 API
-app.post(
-  "/api/compress/sharp",
-  (req: Request, res: Response, next: NextFunction) => {
-    upload.single("image")(req, res, (err: any) => {
-      if (err) return next(err);
-      next();
-    });
-  },
-  async (req: MulterRequest, res: Response) => {
-    try {
-      if (!req.file) {
-        return res.status(400).json({ error: "未上传图片" });
-      }
-
-      const {
-        quality = 0.8,
-        format = "original",
-        maxWidthOrHeight = 0,
-        width = 0,
-        height = 0,
-        resizeMode = "auto",
-        progressive = "false",
-        lossless = "false",
-        losslessLevel = "6",
-      } = req.body;
-
-      const { buffer, mime } = await compressImage("sharp", req.file.buffer, {
-        quality: parseFloat(quality as string) || 0.8,
-        format: format as string,
-        maxWidthOrHeight: String(maxWidthOrHeight),
-        width: String(width),
-        height: String(height),
-        resizeMode: resizeMode as string,
-        progressive: progressive === "true",
-        lossless: lossless === "true",
-        losslessLevel: parseInt(losslessLevel as string),
-      });
-
-      res.set("Content-Type", mime);
-      res.send(buffer);
-    } catch (error) {
-      console.error("Sharp 压缩错误:", error);
-      res.status(500).json({
-        error:
-          "Sharp 压缩失败: " +
-          (error instanceof Error ? error.message : String(error)),
-      });
-    }
-  },
-);
-
-// Jimp 压缩 API
-app.post(
-  "/api/compress/jimp",
-  (req: Request, res: Response, next: NextFunction) => {
-    upload.single("image")(req, res, (err: any) => {
-      if (err) return next(err);
-      next();
-    });
-  },
-  async (req: MulterRequest, res: Response) => {
-    try {
-      if (!req.file) {
-        return res.status(400).json({ error: "未上传图片" });
-      }
-
-      const {
-        quality = 0.8,
-        format = "original",
-        maxWidthOrHeight = 0,
-        width = 0,
-        height = 0,
-        resizeMode = "auto",
-        progressive = "false",
-        lossless = "false",
-        losslessLevel = "6",
-      } = req.body;
-
-      const { buffer, mime } = await compressImage("jimp", req.file.buffer, {
-        quality: parseFloat(quality as string) || 0.8,
-        format: format as string,
-        maxWidthOrHeight: String(maxWidthOrHeight),
-        width: String(width),
-        height: String(height),
-        resizeMode: resizeMode as string,
-        progressive: progressive === "true",
-        lossless: lossless === "true",
-        losslessLevel: parseInt(losslessLevel as string),
-      });
-
-      res.set("Content-Type", mime);
-      res.send(buffer);
-    } catch (error) {
-      console.error("Jimp 压缩错误:", error);
-      res.status(500).json({
-        error:
-          "Jimp 压缩失败: " +
-          (error instanceof Error ? error.message : String(error)),
-      });
-    }
-  },
-);
-
-// 视频抽帧 API：Vercel 无服务器函数不含 ffmpeg 二进制（平台镜像与 61MB 体积双重限制），
-// 明确返回 501 而不是 404，使前端能区分「版本不支持」与「接口不存在」。
-app.post("/api/video/sequence", (_req: Request, res: Response) => {
-  res.status(501).json({
-    error:
-      "当前部署环境不支持视频抽帧（Vercel 无服务器函数不含 ffmpeg）。请改用本机运行 Web-node，或使用桌面版 / SKILL 内置网站。",
-    code: "VIDEO_NOT_SUPPORTED",
+  // 请求日志中间件
+  app.use((req: Request, _res: Response, next: NextFunction) => {
+    console.log(`${new Date().toISOString()} ${req.method} ${req.url}`);
+    next();
   });
-});
 
-// 未匹配的 API 路由
-app.use("/api", (_req: Request, res: Response) => {
-  res.status(404).json({ error: "接口不存在" });
-});
+  mount(app);
 
-// 错误处理中间件
-app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
-  console.error("Server Error:", err);
-  if (err instanceof multer.MulterError) {
-    if (err.code === "LIMIT_FILE_SIZE") {
-      return res.status(413).json({ error: "File too large (max 20MB)" });
+  // 未匹配的路由
+  app.use((_req: Request, res: Response) => {
+    res.status(404).json({ error: "接口不存在" });
+  });
+
+  // 错误处理中间件
+  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+    console.error("Server Error:", err);
+    if (err instanceof multer.MulterError) {
+      if (err.code === "LIMIT_FILE_SIZE") {
+        return res.status(413).json({ error: "File too large (max 20MB)" });
+      }
+      return res.status(400).json({ error: err.message });
     }
-    return res.status(400).json({ error: err.message });
-  }
-  res.status(500).json({ error: err.message || "Internal Server Error" });
-});
+    res.status(500).json({ error: err.message || "Internal Server Error" });
+  });
 
-// Vercel Node 运行时入口：直接导出 express app 作为 handler
-export default app;
+  return app;
+}
+
+/** 压缩路由的公共实现：sharp / jimp 两个函数文件只在 engine 上不同。 */
+export function mountCompress(app: Express, engine: "sharp" | "jimp"): void {
+  app.post(
+    `/api/compress/${engine}`,
+    (req: Request, res: Response, next: NextFunction) => {
+      upload.single("image")(req, res, (err: any) => {
+        if (err) return next(err);
+        next();
+      });
+    },
+    async (req: MulterRequest, res: Response) => {
+      const label = engine === "sharp" ? "Sharp" : "Jimp";
+      try {
+        if (!req.file) {
+          return res.status(400).json({ error: "未上传图片" });
+        }
+
+        const {
+          quality = 0.8,
+          format = "original",
+          maxWidthOrHeight = 0,
+          width = 0,
+          height = 0,
+          resizeMode = "auto",
+          progressive = "false",
+          lossless = "false",
+          losslessLevel = "6",
+        } = req.body;
+
+        const { buffer, mime } = await compressImage(engine, req.file.buffer, {
+          quality: parseFloat(quality as string) || 0.8,
+          format: format as string,
+          maxWidthOrHeight: String(maxWidthOrHeight),
+          width: String(width),
+          height: String(height),
+          resizeMode: resizeMode as string,
+          progressive: progressive === "true",
+          lossless: lossless === "true",
+          losslessLevel: parseInt(losslessLevel as string),
+        });
+
+        res.set("Content-Type", mime);
+        res.send(buffer);
+      } catch (error) {
+        console.error(`${label} 压缩错误:`, error);
+        res.status(500).json({
+          error:
+            `${label} 压缩失败: ` +
+            (error instanceof Error ? error.message : String(error)),
+        });
+      }
+    },
+  );
+}
