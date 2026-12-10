@@ -1,4 +1,4 @@
-import { buildApp, mountCompress } from "../_lib/compress";
+import { buildApp, mountCompress } from "../_lib/compress.js";
 
 const app = buildApp((app) => {
   mountCompress(app, "sharp");

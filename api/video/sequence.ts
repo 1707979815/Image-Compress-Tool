@@ -1,5 +1,5 @@
 import type { Request, Response } from "express";
-import { buildApp } from "../_lib/compress";
+import { buildApp } from "../_lib/compress.js";
 
 const app = buildApp((app) => {
   // 视频抽帧 API：Vercel 无服务器函数不含 ffmpeg 二进制（平台镜像与 61MB 体积双重限制），
